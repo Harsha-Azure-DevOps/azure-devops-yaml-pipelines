@@ -1,0 +1,174 @@
+# ============================================================
+#  Infrastructure Pipeline — Terraform on Azure
+#  Author  : Harsha Vardhan G
+#  Purpose : Plan → Approve → Apply Azure infrastructure
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infrastructure/**
+      - terraform/**
+
+variables:
+  - group: terraform-backend-vars
+  - name: terraformVersion
+    value: '1.7.0'
+  - name: workingDirectory
+    value: '$(System.DefaultWorkingDirectory)/terraform'
+  - name: backendResourceGroup
+    value: 'rg-mebank-tfstate'
+  - name: backendStorageAccount
+    value: 'mebanktfstateprod'
+  - name: backendContainer
+    value: 'tfstate'
+  - name: vmImageName
+    value: 'ubuntu-latest'
+
+stages:
+
+# ─────────────────────────────────────────────
+# STAGE 1 — VALIDATE & FORMAT CHECK
+# ─────────────────────────────────────────────
+- stage: Validate
+  displayName: 'Validate Terraform'
+  jobs:
+  - job: TerraformValidate
+    displayName: 'Format check & validate'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+
+    - task: TerraformInstaller@1
+      displayName: 'Install Terraform $(terraformVersion)'
+      inputs:
+        terraformVersion: $(terraformVersion)
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform init'
+      inputs:
+        provider: 'azurerm'
+        command: 'init'
+        workingDirectory: $(workingDirectory)
+        backendServiceArm: 'Azure-Prod-ServiceConnection'
+        backendAzureRmResourceGroupName: $(backendResourceGroup)
+        backendAzureRmStorageAccountName: $(backendStorageAccount)
+        backendAzureRmContainerName: $(backendContainer)
+        backendAzureRmKey: 'mebank.tfstate'
+
+    - task: Bash@3
+      displayName: 'Terraform format check'
+      inputs:
+        targetType: 'inline'
+        script: |
+          cd $(workingDirectory)
+          terraform fmt -check -recursive
+          echo "Format check passed."
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform validate'
+      inputs:
+        provider: 'azurerm'
+        command: 'validate'
+        workingDirectory: $(workingDirectory)
+
+# ─────────────────────────────────────────────
+# STAGE 2 — PLAN (all envs in parallel)
+# ─────────────────────────────────────────────
+- stage: Plan
+  displayName: 'Terraform Plan'
+  dependsOn: Validate
+  condition: succeeded()
+  jobs:
+
+  - job: PlanDev
+    displayName: 'Plan — dev'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - template: templates/terraform-plan.yml
+      parameters:
+        environment: 'dev'
+        serviceConnection: 'Azure-Dev-ServiceConnection'
+        tfVarsFile: 'environments/dev.tfvars'
+        workingDirectory: $(workingDirectory)
+        backendKey: 'mebank-dev.tfstate'
+
+  - job: PlanQA
+    displayName: 'Plan — qa'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - template: templates/terraform-plan.yml
+      parameters:
+        environment: 'qa'
+        serviceConnection: 'Azure-QA-ServiceConnection'
+        tfVarsFile: 'environments/qa.tfvars'
+        workingDirectory: $(workingDirectory)
+        backendKey: 'mebank-qa.tfstate'
+
+  - job: PlanProd
+    displayName: 'Plan — production'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - template: templates/terraform-plan.yml
+      parameters:
+        environment: 'prod'
+        serviceConnection: 'Azure-Prod-ServiceConnection'
+        tfVarsFile: 'environments/prod.tfvars'
+        workingDirectory: $(workingDirectory)
+        backendKey: 'mebank-prod.tfstate'
+
+# ─────────────────────────────────────────────
+# STAGE 3 — APPLY DEV
+# ─────────────────────────────────────────────
+- stage: ApplyDev
+  displayName: 'Apply → Dev'
+  dependsOn: Plan
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: ApplyDevJob
+    displayName: 'Terraform apply — dev'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'terraform-dev'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/terraform-apply.yml
+            parameters:
+              environment: 'dev'
+              serviceConnection: 'Azure-Dev-ServiceConnection'
+              tfVarsFile: 'environments/dev.tfvars'
+              workingDirectory: $(workingDirectory)
+              backendKey: 'mebank-dev.tfstate'
+
+# ─────────────────────────────────────────────
+# STAGE 4 — APPLY PROD (with approval gate)
+# ─────────────────────────────────────────────
+- stage: ApplyProd
+  displayName: 'Apply → Production'
+  dependsOn: ApplyDev
+  condition: succeeded()
+  jobs:
+  - deployment: ApplyProdJob
+    displayName: 'Terraform apply — production'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'terraform-prod'         # approval gate configured in Azure DevOps environment
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/terraform-apply.yml
+            parameters:
+              environment: 'prod'
+              serviceConnection: 'Azure-Prod-ServiceConnection'
+              tfVarsFile: 'environments/prod.tfvars'
+              workingDirectory: $(workingDirectory)
+              backendKey: 'mebank-prod.tfstate'

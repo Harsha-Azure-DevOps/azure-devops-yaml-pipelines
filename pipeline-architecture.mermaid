@@ -1,0 +1,70 @@
+flowchart TD
+    DEV_PUSH["fa:fa-code-branch Push to develop"] -->|triggers| BUILD
+    MAIN_PUSH["fa:fa-code-branch Push to main"] -->|triggers| BUILD
+    PR["fa:fa-code-pull-request Pull Request"] -->|triggers| PR_VAL
+
+    subgraph PR_VAL["PR Validation Pipeline"]
+        direction LR
+        LINT["Lint\nFlake8 · Black · Bandit"] --> UT["Unit Tests\n80% coverage gate"]
+        UT --> DOCKER_PR["Docker Build\npreview only"]
+        DOCKER_PR --> HELM_LINT["Helm Lint\nall environments"]
+        HELM_LINT --> TF_PLAN_PR["Terraform Plan\ndrift check"]
+    end
+
+    subgraph BUILD["Stage 1 — Build"]
+        INSTALL["Install deps"] --> TEST["Unit Tests\n+ Coverage"]
+        TEST --> DOCKER_BUILD["Docker Build"]
+        DOCKER_BUILD --> ACR_PUSH["Push to ACR\nimage:build-id"]
+        ACR_PUSH --> HELM_ART["Publish Helm\ncharts artifact"]
+    end
+
+    subgraph SCAN["Stage 2 — Security Scan"]
+        TRIVY["Trivy\nContainer Scan"]
+        TRIVY -->|"HIGH/CRITICAL → fail"| SCAN_GATE{Pass?}
+    end
+
+    subgraph DEPLOY_DEV["Stage 3 — Deploy Dev"]
+        HELM_DEV["Helm upgrade\naks-mebank-dev\n1 replica"]
+        VERIFY_DEV["Verify rollout\n+ pod status"]
+        HELM_DEV --> VERIFY_DEV
+    end
+
+    subgraph INT_TEST["Stage 4 — Integration Tests"]
+        IT["Integration\ntest suite"] --> IT_RESULTS["Publish\ntest results"]
+    end
+
+    subgraph DEPLOY_QA["Stage 5 — Deploy QA"]
+        HELM_QA["Helm upgrade\naks-mebank-qa\n2 replicas"]
+        VERIFY_QA["Verify rollout\n+ pod status"]
+        HELM_QA --> VERIFY_QA
+    end
+
+    subgraph APPROVAL["Stage 6 — Approval Gate"]
+        MANUAL["Manual approval\n24h window\nRelease Manager"]
+    end
+
+    subgraph DEPLOY_PROD["Stage 7 — Production (Blue/Green)"]
+        HELM_PROD["Helm upgrade\naks-mebank-prod\n3 replicas"]
+        SMOKE["Smoke tests\nhealth checks"]
+        TAG["Tag image\nas stable"]
+        HELM_PROD --> SMOKE --> TAG
+    end
+
+    BUILD --> SCAN
+    SCAN_GATE -->|pass| DEPLOY_DEV
+    DEPLOY_DEV --> INT_TEST
+    INT_TEST --> DEPLOY_QA
+    DEPLOY_QA -->|main branch only| APPROVAL
+    APPROVAL -->|approved| DEPLOY_PROD
+
+    ROLLBACK["fa:fa-rotate-left Emergency\nRollback Pipeline\nManual trigger only"] -.->|helm rollback| DEPLOY_PROD
+
+    style BUILD fill:#E6F1FB,stroke:#378ADD,color:#0C447C
+    style SCAN fill:#FAEEDA,stroke:#BA7517,color:#633806
+    style DEPLOY_DEV fill:#E1F5EE,stroke:#1D9E75,color:#085041
+    style INT_TEST fill:#EEEDFE,stroke:#7F77DD,color:#3C3489
+    style DEPLOY_QA fill:#E1F5EE,stroke:#1D9E75,color:#085041
+    style APPROVAL fill:#FAEEDA,stroke:#BA7517,color:#633806
+    style DEPLOY_PROD fill:#EAF3DE,stroke:#639922,color:#27500A
+    style PR_VAL fill:#FBEAF0,stroke:#D4537E,color:#72243E
+    style ROLLBACK fill:#FCEBEB,stroke:#E24B4A,color:#A32D2D

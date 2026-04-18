@@ -1,0 +1,124 @@
+# ============================================================
+#  Reusable Template — Helm Deploy to AKS
+#  Author  : Harsha Vardhan G
+#  Usage   : Referenced by main pipeline stages
+# ============================================================
+
+parameters:
+  - name: environment
+    type: string
+  - name: namespace
+    type: string
+  - name: aksServiceConnection
+    type: string
+  - name: imageTag
+    type: string
+  - name: replicaCount
+    type: number
+    default: 1
+  - name: resourceRequestCpu
+    type: string
+    default: '100m'
+  - name: resourceRequestMemory
+    type: string
+    default: '128Mi'
+  - name: resourceLimitCpu
+    type: string
+    default: '500m'
+  - name: resourceLimitMemory
+    type: string
+    default: '512Mi'
+
+steps:
+
+- task: DownloadPipelineArtifact@2
+  displayName: 'Download Helm charts'
+  inputs:
+    artifact: 'helm-charts'
+    path: '$(Pipeline.Workspace)/helm-charts'
+
+- task: HelmInstaller@1
+  displayName: 'Install Helm'
+  inputs:
+    helmVersionToInstall: 'latest'
+
+- task: AzureCLI@2
+  displayName: 'Get AKS credentials'
+  inputs:
+    azureSubscription: '${{ parameters.aksServiceConnection }}'
+    scriptType: 'bash'
+    scriptLocation: 'inlineScript'
+    inlineScript: |
+      az aks get-credentials \
+        --resource-group rg-mebank-${{ parameters.environment }} \
+        --name aks-mebank-${{ parameters.environment }} \
+        --overwrite-existing
+      kubectl config current-context
+      kubectl get nodes
+
+- task: Bash@3
+  displayName: 'Create namespace if not exists'
+  inputs:
+    targetType: 'inline'
+    script: |
+      kubectl create namespace ${{ parameters.namespace }} \
+        --dry-run=client -o yaml | kubectl apply -f -
+      kubectl label namespace ${{ parameters.namespace }} \
+        environment=${{ parameters.environment }} --overwrite
+
+- task: Bash@3
+  displayName: 'Sync ACR pull secret'
+  inputs:
+    targetType: 'inline'
+    script: |
+      kubectl create secret docker-registry acr-pull-secret \
+        --docker-server=$(containerRegistry) \
+        --docker-username=$(ACR_USERNAME) \
+        --docker-password=$(ACR_PASSWORD) \
+        --namespace=${{ parameters.namespace }} \
+        --dry-run=client -o yaml | kubectl apply -f -
+
+- task: Bash@3
+  displayName: 'Helm upgrade / install — ${{ parameters.environment }}'
+  inputs:
+    targetType: 'inline'
+    script: |
+      helm upgrade --install app-service \
+        $(Pipeline.Workspace)/helm-charts/app-service \
+        --namespace ${{ parameters.namespace }} \
+        --create-namespace \
+        --set image.repository=$(containerRegistry)/$(imageRepository) \
+        --set image.tag=${{ parameters.imageTag }} \
+        --set replicaCount=${{ parameters.replicaCount }} \
+        --set resources.requests.cpu=${{ parameters.resourceRequestCpu }} \
+        --set resources.requests.memory=${{ parameters.resourceRequestMemory }} \
+        --set resources.limits.cpu=${{ parameters.resourceLimitCpu }} \
+        --set resources.limits.memory=${{ parameters.resourceLimitMemory }} \
+        --set environment=${{ parameters.environment }} \
+        --values $(Pipeline.Workspace)/helm-charts/app-service/values-${{ parameters.environment }}.yaml \
+        --atomic \
+        --timeout 10m \
+        --wait \
+        --history-max 5
+
+- task: Bash@3
+  displayName: 'Verify rollout'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Verifying deployment rollout..."
+      kubectl rollout status deployment/app-service \
+        -n ${{ parameters.namespace }} \
+        --timeout=5m
+
+      echo ""
+      echo "=== Running Pods ==="
+      kubectl get pods -n ${{ parameters.namespace }} -l app=app-service
+
+      echo ""
+      echo "=== Service Endpoints ==="
+      kubectl get svc -n ${{ parameters.namespace }} -l app=app-service
+
+      echo ""
+      echo "=== Helm Release Status ==="
+      helm status app-service -n ${{ parameters.namespace }}

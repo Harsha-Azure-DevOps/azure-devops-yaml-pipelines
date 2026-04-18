@@ -1,0 +1,329 @@
+# ============================================================
+#  Multi-Stage CI/CD Pipeline — Azure DevOps
+#  Author  : Harsha Vardhan G
+#  Purpose : Build → Test → Push to ACR → Deploy to AKS
+#  Envs    : Development | QA | Production
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+      - release/*
+  paths:
+    exclude:
+      - docs/*
+      - README.md
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+variables:
+  - group: global-pipeline-vars          # Azure DevOps Variable Group
+  - name: imageRepository
+    value: 'app-service'
+  - name: containerRegistry
+    value: 'mebankacrprod.azurecr.io'
+  - name: dockerfilePath
+    value: '$(Build.SourcesDirectory)/Dockerfile'
+  - name: tag
+    value: '$(Build.BuildId)'
+  - name: kubernetesNamespaceDev
+    value: 'dev'
+  - name: kubernetesNamespaceQA
+    value: 'qa'
+  - name: kubernetesNamespaceProd
+    value: 'production'
+  - name: helmChartPath
+    value: '$(Build.SourcesDirectory)/helm'
+  - name: vmImageName
+    value: 'ubuntu-latest'
+
+# ─────────────────────────────────────────────
+# STAGE 1 — BUILD & UNIT TEST
+# ─────────────────────────────────────────────
+stages:
+
+- stage: Build
+  displayName: 'Build & Unit Test'
+  jobs:
+  - job: BuildJob
+    displayName: 'Build Application'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+
+    - task: UsePythonVersion@0
+      displayName: 'Set Python version'
+      inputs:
+        versionSpec: '3.11'
+        addToPath: true
+
+    - script: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+      displayName: 'Install dependencies'
+
+    - script: |
+        pip install pytest pytest-cov
+        pytest tests/ --junitxml=test-results/junit.xml \
+               --cov=src --cov-report=xml:coverage.xml \
+               --cov-report=html:coverage-report
+      displayName: 'Run unit tests with coverage'
+      continueOnError: false
+
+    - task: PublishTestResults@2
+      displayName: 'Publish test results'
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: 'test-results/junit.xml'
+        failTaskOnFailedTests: true
+
+    - task: PublishCodeCoverageResults@1
+      displayName: 'Publish code coverage'
+      inputs:
+        codeCoverageTool: 'Cobertura'
+        summaryFileLocation: 'coverage.xml'
+        reportDirectory: 'coverage-report'
+
+    - task: Docker@2
+      displayName: 'Build Docker image'
+      inputs:
+        containerRegistry: 'ACR-ServiceConnection'
+        repository: $(imageRepository)
+        command: 'build'
+        Dockerfile: $(dockerfilePath)
+        tags: |
+          $(tag)
+          latest
+        arguments: '--build-arg BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ") --build-arg VCS_REF=$(Build.SourceVersion)'
+
+    - task: Docker@2
+      displayName: 'Push Docker image to ACR'
+      inputs:
+        containerRegistry: 'ACR-ServiceConnection'
+        repository: $(imageRepository)
+        command: 'push'
+        tags: |
+          $(tag)
+          latest
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Helm charts as artifact'
+      inputs:
+        targetPath: '$(helmChartPath)'
+        artifact: 'helm-charts'
+        publishLocation: 'pipeline'
+
+# ─────────────────────────────────────────────
+# STAGE 2 — SECURITY SCAN
+# ─────────────────────────────────────────────
+- stage: SecurityScan
+  displayName: 'Security & Vulnerability Scan'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: ContainerScan
+    displayName: 'Trivy Container Scan'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+
+    - script: |
+        sudo apt-get install -y wget apt-transport-https gnupg lsb-release
+        wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+        echo deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main | \
+          sudo tee -a /etc/apt/sources.list.d/trivy.list
+        sudo apt-get update && sudo apt-get install -y trivy
+      displayName: 'Install Trivy'
+
+    - script: |
+        trivy image --exit-code 0 --severity LOW,MEDIUM \
+          --format template --template "@contrib/sarif.tpl" \
+          -o trivy-results-medium.sarif \
+          $(containerRegistry)/$(imageRepository):$(tag)
+
+        trivy image --exit-code 1 --severity HIGH,CRITICAL \
+          --format template --template "@contrib/sarif.tpl" \
+          -o trivy-results-critical.sarif \
+          $(containerRegistry)/$(imageRepository):$(tag)
+      displayName: 'Scan image for vulnerabilities'
+      continueOnError: false
+
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish scan results'
+      inputs:
+        PathtoPublish: 'trivy-results-critical.sarif'
+        ArtifactName: 'security-scan-results'
+
+# ─────────────────────────────────────────────
+# STAGE 3 — DEPLOY TO DEVELOPMENT
+# ─────────────────────────────────────────────
+- stage: DeployDev
+  displayName: 'Deploy → Development'
+  dependsOn: SecurityScan
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+  variables:
+    - group: dev-environment-vars
+  jobs:
+  - deployment: DeployToDev
+    displayName: 'Deploy to AKS Dev'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'development'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/helm-deploy.yml
+            parameters:
+              environment: 'dev'
+              namespace: $(kubernetesNamespaceDev)
+              aksServiceConnection: 'AKS-Dev-ServiceConnection'
+              imageTag: $(tag)
+              replicaCount: 1
+              resourceRequestCpu: '100m'
+              resourceRequestMemory: '128Mi'
+              resourceLimitCpu: '500m'
+              resourceLimitMemory: '512Mi'
+
+# ─────────────────────────────────────────────
+# STAGE 4 — INTEGRATION TESTS (QA)
+# ─────────────────────────────────────────────
+- stage: IntegrationTest
+  displayName: 'Integration Tests → QA'
+  dependsOn: DeployDev
+  condition: succeeded()
+  jobs:
+  - job: IntegrationTestJob
+    displayName: 'Run integration test suite'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+
+    - script: |
+        pip install pytest requests
+        pytest integration-tests/ \
+          --junitxml=integration-test-results/junit.xml \
+          -v --tb=short
+      displayName: 'Execute integration tests'
+      env:
+        API_BASE_URL: $(DEV_API_URL)
+        API_KEY: $(DEV_API_KEY)
+
+    - task: PublishTestResults@2
+      displayName: 'Publish integration test results'
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: 'integration-test-results/junit.xml'
+        testRunTitle: 'Integration Tests'
+
+# ─────────────────────────────────────────────
+# STAGE 5 — DEPLOY TO QA
+# ─────────────────────────────────────────────
+- stage: DeployQA
+  displayName: 'Deploy → QA'
+  dependsOn: IntegrationTest
+  condition: succeeded()
+  variables:
+    - group: qa-environment-vars
+  jobs:
+  - deployment: DeployToQA
+    displayName: 'Deploy to AKS QA'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'qa'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/helm-deploy.yml
+            parameters:
+              environment: 'qa'
+              namespace: $(kubernetesNamespaceQA)
+              aksServiceConnection: 'AKS-QA-ServiceConnection'
+              imageTag: $(tag)
+              replicaCount: 2
+              resourceRequestCpu: '200m'
+              resourceRequestMemory: '256Mi'
+              resourceLimitCpu: '1000m'
+              resourceLimitMemory: '1Gi'
+
+# ─────────────────────────────────────────────
+# STAGE 6 — PRODUCTION APPROVAL GATE
+# ─────────────────────────────────────────────
+- stage: ProductionApproval
+  displayName: 'Production Approval Gate'
+  dependsOn: DeployQA
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: waitForApproval
+    displayName: 'Await release manager approval'
+    pool: server
+    timeoutInMinutes: 1440            # 24-hour approval window
+    steps:
+    - task: ManualValidation@0
+      displayName: 'Manual approval — Production deployment'
+      inputs:
+        notifyUsers: |
+          release-manager@mebank.com.au
+          devops-team@mebank.com.au
+        instructions: |
+          Build $(Build.BuildId) is ready for production deployment.
+          Image: $(containerRegistry)/$(imageRepository):$(tag)
+          Review: https://dev.azure.com/mebank/pipelines/$(Build.BuildId)
+          Please validate QA test results before approving.
+        onTimeout: 'reject'
+
+# ─────────────────────────────────────────────
+# STAGE 7 — DEPLOY TO PRODUCTION (Blue/Green)
+# ─────────────────────────────────────────────
+- stage: DeployProduction
+  displayName: 'Deploy → Production (Blue/Green)'
+  dependsOn: ProductionApproval
+  condition: succeeded()
+  variables:
+    - group: prod-environment-vars
+  jobs:
+  - deployment: DeployToProduction
+    displayName: 'Blue/Green deploy to AKS Production'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/helm-deploy.yml
+            parameters:
+              environment: 'prod'
+              namespace: $(kubernetesNamespaceProd)
+              aksServiceConnection: 'AKS-Prod-ServiceConnection'
+              imageTag: $(tag)
+              replicaCount: 3
+              resourceRequestCpu: '500m'
+              resourceRequestMemory: '512Mi'
+              resourceLimitCpu: '2000m'
+              resourceLimitMemory: '2Gi'
+
+          - template: templates/smoke-test.yml
+            parameters:
+              environment: 'production'
+              appUrl: $(PROD_APP_URL)
+
+          - task: AzureCLI@2
+            displayName: 'Tag successful production image'
+            inputs:
+              azureSubscription: 'Azure-Prod-ServiceConnection'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az acr import \
+                  --name mebankacrprod \
+                  --source $(containerRegistry)/$(imageRepository):$(tag) \
+                  --image $(imageRepository):stable-$(tag)
+                echo "Image tagged as stable: stable-$(tag)"

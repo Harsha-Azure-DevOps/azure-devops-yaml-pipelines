@@ -1,0 +1,136 @@
+# ============================================================
+#  Emergency Rollback Pipeline
+#  Author  : Harsha Vardhan G
+#  Purpose : One-click rollback to previous Helm release
+#  Trigger : Manual only — never auto-triggered
+# ============================================================
+
+trigger: none
+pr: none
+
+parameters:
+  - name: environment
+    displayName: 'Environment to rollback'
+    type: string
+    default: 'production'
+    values:
+      - development
+      - qa
+      - production
+
+  - name: rollbackRevision
+    displayName: 'Helm revision to rollback to (0 = previous)'
+    type: number
+    default: 0
+
+  - name: confirmRollback
+    displayName: 'Type CONFIRM to proceed'
+    type: string
+    default: ''
+
+variables:
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: namespace
+    ${{ if eq(parameters.environment, 'production') }}:
+      value: 'production'
+    ${{ if eq(parameters.environment, 'qa') }}:
+      value: 'qa'
+    ${{ if eq(parameters.environment, 'development') }}:
+      value: 'dev'
+
+stages:
+
+- stage: RollbackValidation
+  displayName: 'Validate rollback request'
+  jobs:
+  - job: ValidateConfirmation
+    displayName: 'Confirm rollback intent'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - script: |
+        if [ "${{ parameters.confirmRollback }}" != "CONFIRM" ]; then
+          echo "ERROR: You must type CONFIRM to proceed with rollback."
+          echo "Received: '${{ parameters.confirmRollback }}'"
+          exit 1
+        fi
+        echo "Rollback confirmed for environment: ${{ parameters.environment }}"
+        echo "Target revision: ${{ parameters.rollbackRevision }}"
+      displayName: 'Confirm rollback intent'
+
+- stage: ExecuteRollback
+  displayName: 'Execute rollback → ${{ parameters.environment }}'
+  dependsOn: RollbackValidation
+  condition: succeeded()
+  jobs:
+  - deployment: RollbackDeployment
+    displayName: 'Helm rollback'
+    pool:
+      vmImage: $(vmImageName)
+    environment: '${{ parameters.environment }}'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          - task: AzureCLI@2
+            displayName: 'Get AKS credentials'
+            inputs:
+              azureSubscription: 'Azure-${{ parameters.environment }}-ServiceConnection'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az aks get-credentials \
+                  --resource-group rg-mebank-${{ parameters.environment }} \
+                  --name aks-mebank-${{ parameters.environment }} \
+                  --overwrite-existing
+
+          - task: Bash@3
+            displayName: 'Show current & available Helm history'
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "=== Current Release ==="
+                helm status app-service -n $(namespace)
+
+                echo ""
+                echo "=== Helm Release History ==="
+                helm history app-service -n $(namespace) --max 10
+
+          - task: HelmInstaller@1
+            inputs:
+              helmVersionToInstall: 'latest'
+
+          - task: Bash@3
+            displayName: 'Execute Helm rollback'
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "Rolling back app-service in $(namespace) to revision ${{ parameters.rollbackRevision }}..."
+                helm rollback app-service ${{ parameters.rollbackRevision }} \
+                  -n $(namespace) \
+                  --wait \
+                  --timeout 5m
+
+                echo ""
+                echo "=== Post-Rollback Status ==="
+                kubectl rollout status deployment/app-service -n $(namespace)
+                kubectl get pods -n $(namespace) -l app=app-service
+                echo "Rollback completed successfully."
+
+          - task: Bash@3
+            displayName: 'Post-rollback smoke test'
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "Verifying application health post-rollback..."
+                sleep 15
+                HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+                  --max-time 10 "$(APP_URL)/health")
+                if [ "$HTTP_CODE" -eq 200 ]; then
+                  echo "Health check PASSED after rollback (HTTP $HTTP_CODE)"
+                else
+                  echo "WARNING: Health check returned HTTP $HTTP_CODE after rollback."
+                  exit 1
+                fi

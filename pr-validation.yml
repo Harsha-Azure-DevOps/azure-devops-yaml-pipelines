@@ -1,0 +1,161 @@
+# ============================================================
+#  Pull Request Validation Pipeline
+#  Author  : Harsha Vardhan G
+#  Purpose : Fast feedback on PRs — lint, test, scan, preview
+#  Runs    : On every pull request to main or develop
+# ============================================================
+
+trigger: none
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+  autoCancel: true
+
+variables:
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: containerRegistry
+    value: 'mebankacrprod.azurecr.io'
+  - name: imageRepository
+    value: 'app-service'
+  - name: prTag
+    value: 'pr-$(System.PullRequest.PullRequestNumber)'
+
+stages:
+
+- stage: PRValidation
+  displayName: 'PR Validation'
+  jobs:
+
+  - job: Lint
+    displayName: 'Lint & static analysis'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+
+    - script: |
+        pip install flake8 black mypy bandit pylint
+        echo "--- Flake8 ---"
+        flake8 src/ --max-line-length=120 --statistics
+        echo "--- Black format check ---"
+        black --check src/
+        echo "--- Bandit security lint ---"
+        bandit -r src/ -ll
+        echo "--- MyPy type check ---"
+        mypy src/ --ignore-missing-imports
+      displayName: 'Python lint & type check'
+
+    - script: |
+        pip install yamllint
+        yamllint .azure-pipelines/ -c .yamllint.yml
+      displayName: 'YAML lint — pipeline files'
+
+    - script: |
+        docker run --rm \
+          -v $(Build.SourcesDirectory):/workspace \
+          hadolint/hadolint hadolint /workspace/Dockerfile
+      displayName: 'Dockerfile lint (Hadolint)'
+
+  - job: UnitTests
+    displayName: 'Unit tests'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+
+    - script: |
+        pip install -r requirements.txt pytest pytest-cov
+        pytest tests/unit/ \
+          --junitxml=test-results/unit-junit.xml \
+          --cov=src --cov-fail-under=80 \
+          -v --tb=short
+      displayName: 'Run unit tests (80% coverage gate)'
+
+    - task: PublishTestResults@2
+      inputs:
+        testResultsFiles: 'test-results/unit-junit.xml'
+        testRunTitle: 'PR Unit Tests'
+
+  - job: PRDockerBuild
+    displayName: 'Docker build preview'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+
+    - task: Docker@2
+      displayName: 'Build PR image (no push)'
+      inputs:
+        containerRegistry: 'ACR-ServiceConnection'
+        repository: $(imageRepository)
+        command: 'build'
+        Dockerfile: '$(Build.SourcesDirectory)/Dockerfile'
+        tags: $(prTag)
+        arguments: '--no-cache'
+
+    - script: |
+        docker inspect $(containerRegistry)/$(imageRepository):$(prTag) \
+          --format='{{json .Config.Labels}}' | python3 -m json.tool
+        echo "Image size:"
+        docker image ls $(containerRegistry)/$(imageRepository):$(prTag) \
+          --format="{{.Size}}"
+      displayName: 'Image inspection'
+
+  - job: HelmLint
+    displayName: 'Helm chart lint'
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+
+    - task: HelmInstaller@1
+      inputs:
+        helmVersionToInstall: 'latest'
+
+    - script: |
+        for ENV in dev qa prod; do
+          echo "=== Linting values-${ENV}.yaml ==="
+          helm lint helm/app-service \
+            -f helm/app-service/values-${ENV}.yaml \
+            --strict
+        done
+      displayName: 'Lint Helm charts for all envs'
+
+    - script: |
+        helm template app-service helm/app-service \
+          -f helm/app-service/values-dev.yaml \
+          --debug | kubectl apply --dry-run=client -f -
+      displayName: 'Dry-run Helm template → kubectl'
+
+  - job: TerraformPlan
+    displayName: 'Terraform plan (IaC drift check)'
+    pool:
+      vmImage: $(vmImageName)
+    condition: eq(variables['System.PullRequest.TargetBranch'], 'refs/heads/main')
+    steps:
+
+    - task: TerraformInstaller@1
+      inputs:
+        terraformVersion: '1.7.0'
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform init'
+      inputs:
+        provider: 'azurerm'
+        command: 'init'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/terraform'
+        backendServiceArm: 'Azure-Dev-ServiceConnection'
+        backendAzureRmResourceGroupName: 'rg-mebank-tfstate'
+        backendAzureRmStorageAccountName: 'mebanktfstateprod'
+        backendAzureRmContainerName: 'tfstate'
+        backendAzureRmKey: 'mebank-dev.tfstate'
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform plan (PR preview)'
+      inputs:
+        provider: 'azurerm'
+        command: 'plan'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/terraform'
+        environmentServiceNameAzureRM: 'Azure-Dev-ServiceConnection'
+        commandOptions: '-var-file=environments/dev.tfvars -out=pr.tfplan -detailed-exitcode'
+      continueOnError: true

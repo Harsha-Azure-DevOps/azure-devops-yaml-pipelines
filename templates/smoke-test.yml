@@ -1,0 +1,60 @@
+# ============================================================
+#  Reusable Template — Post-Deploy Smoke Tests
+#  Author  : Harsha Vardhan G
+# ============================================================
+
+parameters:
+  - name: environment
+    type: string
+  - name: appUrl
+    type: string
+  - name: retries
+    type: number
+    default: 5
+  - name: retryDelaySeconds
+    type: number
+    default: 15
+
+steps:
+
+- task: Bash@3
+  displayName: 'Smoke test — ${{ parameters.environment }}'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Running smoke tests against: ${{ parameters.appUrl }}"
+      RETRIES=${{ parameters.retries }}
+      DELAY=${{ parameters.retryDelaySeconds }}
+
+      for i in $(seq 1 $RETRIES); do
+        echo "Attempt $i of $RETRIES..."
+        HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+          --max-time 10 \
+          "${{ parameters.appUrl }}/health")
+
+        if [ "$HTTP_CODE" -eq 200 ]; then
+          echo "Health check PASSED (HTTP $HTTP_CODE)"
+          break
+        else
+          echo "Health check returned HTTP $HTTP_CODE"
+          if [ $i -lt $RETRIES ]; then
+            echo "Retrying in ${DELAY}s..."
+            sleep $DELAY
+          else
+            echo "All $RETRIES attempts failed. Deployment smoke test FAILED."
+            exit 1
+          fi
+        fi
+      done
+
+      echo ""
+      echo "=== Additional endpoint checks ==="
+      for ENDPOINT in "/api/v1/status" "/metrics" "/readyz"; do
+        CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+          --max-time 10 \
+          "${{ parameters.appUrl }}${ENDPOINT}" || echo "000")
+        echo "  $ENDPOINT → HTTP $CODE"
+      done
+
+      echo ""
+      echo "All smoke tests passed for ${{ parameters.environment }}."
